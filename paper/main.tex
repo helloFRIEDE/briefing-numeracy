@@ -1,0 +1,176 @@
+\documentclass{article}
+
+\usepackage{arxiv}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{natbib}
+\usepackage{cleveref}
+\usepackage{xspace}
+
+\input{numbers}
+
+\newcommand{\raw}{\textsc{Raw}\xspace}
+\newcommand{\computed}{\textsc{Computed}\xspace}
+\newcommand{\partialc}{\textsc{Partial}\xspace}
+
+\title{Compute, Then Narrate? Measuring Numerical Hallucination in LLM-Generated Portfolio Briefings}
+
+\author{
+  Amy \\
+  Graduate Institute of Computer Science \\
+  \texttt{ann13568@gmail.com}
+}
+
+\date{December 2026}
+
+\renewcommand{\shorttitle}{Compute, Then Narrate?}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Personal finance tools increasingly use large language models (LLMs) to turn portfolio data into prose, a setting where a single wrong number misleads the reader. A common design is \emph{compute-then-narrate}: deterministic code computes every figure and the model only verbalises them. We test whether this design actually removes numerical errors, and what happens when the user asks about a figure the code did not supply. Using ETF Watch, a holdings tracker built in our earlier work, we generate \NBriefings{} weekly briefings with \ModelName{} for \NCases{} seeded synthetic portfolios under three inputs: raw daily prices (\raw), the tool's precomputed summary (\computed), and the summary with the requested return figures removed (\partialc). A deterministic checker extracts every Arabic-numeral claim and matches it against ground truth computed from the same data. The claim error rate is \ErrRaw\% for \raw, \ErrComputed\% for \computed{} and \ErrPartial\% for \partialc. Error injection shows the checker detects \PerturbRecall\% of perturbed numbers. Precomputation sharply reduces numerical errors, but the remaining risk shifts to figures that are requested yet missing, which the model may fabricate rather than decline.
+\end{abstract}
+
+\keywords{LLM \and hallucination \and numerical faithfulness \and data-to-text \and personal finance}
+
+\section{Introduction}
+
+A weekly ``what happened to my holdings'' briefing is an appealing use of an LLM: the reader gets a short, plain-language account instead of a table. It is also a setting where hallucination is costly. A briefing that states a $+3\%$ weekly return when the true value is $-3\%$ reads just as fluently, and the reader has no reason to check it.
+
+Our earlier system, ETF Watch~\citep{etfwatch2026}, adopts a design we call \emph{compute-then-narrate}. Code computes portfolio value, unrealised profit and loss, allocation weights, period returns, drawdown and a moving-average trend label; the LLM receives only these computed figures and is instructed not to invent numbers. The design follows the broader idea of delegating arithmetic to an interpreter rather than to the model~\citep{gao2023pal,schick2023toolformer}. When we built the tool, however, we did not measure whether the design works. This paper asks three questions:
+
+\begin{description}
+  \item[RQ1] How much does precomputation reduce numerical errors compared with giving the model raw prices and asking it to compute the figures itself?
+  \item[RQ2] When the briefing template asks for a figure that the context does not contain, does the model decline or fabricate it?
+  \item[RQ3] Can a simple deterministic checker detect these errors reliably enough to be used as a guard?
+\end{description}
+
+Our contributions are (i) a controlled, fully reproducible comparison of three input conditions on the same seeded portfolios; (ii) a deterministic numeric checker for Chinese-language briefings that labels each claim as supported, unsupported, attributed to the wrong holding, or stated with the wrong direction; and (iii) a validation of that checker by error injection and manual audit. All code, data, cached model outputs and the commands that regenerate every number in this paper are released.\footnote{Repository: \url{https://github.com/helloFRIEDE/briefing-numeracy}.}
+
+\section{Related work}
+
+\paragraph{Hallucination and numerical faithfulness.} Hallucination, text unsupported by the source, is well documented across generation tasks~\citep{ji2023survey}. In abstractive summarisation, \citet{maynez2020faithfulness} found unsupported content to be common, and \citet{zhao2020quantity} targeted quantities specifically, verifying numbers, dates and amounts in candidate summaries to rerank them. In data-to-text generation, \citet{wiseman2017challenges} showed that neural systems describing basketball box scores often state wrong statistics, and evaluated outputs by extracting numeric records and comparing them with the source table. Our checker follows this extract-and-compare tradition, adapted to a financial setting where many correct numbers are \emph{derived} (e.g., a weight) rather than copied.
+
+\paragraph{Delegating computation.} Program-aided language models~\citep{gao2023pal} let the model write code and leave the arithmetic to an interpreter; Toolformer~\citep{schick2023toolformer} teaches models to call tools such as a calculator. Retrieval augmentation~\citep{lewis2020rag} similarly grounds generation in supplied evidence. Compute-then-narrate is the simplest end of this spectrum: the application, not the model, decides which figures to compute.
+
+\paragraph{Financial numerical reasoning.} FinQA~\citep{chen2021finqa} and FinanceBench~\citep{islam2023financebench} evaluate numerical question answering over financial documents and report substantial error rates for strong models. These benchmarks score a single answer per question; we instead score every number in free-form prose, where errors can hide among many correct figures.
+
+\section{Experimental setup}
+
+\subsection{System and task}
+
+ETF Watch (commit \texttt{cdb2afc}) is a personal tracker for Taiwanese and US holdings. Its briefing feature sends the model a system prompt (respond in Traditional Chinese; use only the supplied numbers; no buy or sell advice) and a user message containing the portfolio context followed by a fixed instruction. The instruction asks for a one-sentence summary of overall profit and loss, two to three sentences per holding on its one-week and one-month performance and trend, and two to three risks such as concentration, drawdown or currency exposure. We reuse the tool's prompt and instruction verbatim; only the context varies across conditions.
+
+\subsection{Portfolios}
+
+We generate \NCases{} synthetic portfolios with a fixed seed. Each holds two to five instruments drawn from five Taiwanese (e.g., 0050, 00878, 2330) and five US (e.g., NVDA, VOO) tickers, with realistic share counts, including odd lots and fractional US shares. Daily closes over 126 trading days follow geometric Brownian motion with instrument-specific drift and volatility plus a per-case random regime, so that some portfolios are in profit and others at a loss. Portfolios containing US instruments also receive a USD/TWD series. Prices are rounded to the precision a user sees (two decimals; three for the exchange rate) before any computation, so the raw data shown to the model is exactly the data the ground truth is computed from. Synthetic data removes any dependence on a market-data provider and makes the inputs reproducible bit for bit.
+
+\subsection{Conditions}
+
+\begin{description}
+  \item[\raw] Holdings (shares, average cost, currency), all 126 daily closes per instrument and the exchange-rate series, plus written definitions of each figure (e.g., one-week return uses five trading days). The system prompt is amended to allow figures computed from the supplied data.
+  \item[\computed] ETF Watch's own context: totals, the exchange rate, and one line per holding with price, weight, unrealised return, one-week, one-month and three-month returns, trend label and maximum drawdown.
+  \item[\partialc] \computed{} with the period returns, trend and drawdown removed. The instruction still asks for one-week and one-month performance, so the requested figures are missing.
+\end{description}
+
+Each portfolio is briefed twice under each condition with \ModelName{} via Azure OpenAI at default sampling settings, giving \NBriefings{} briefings. Outputs are cached with a hash of the exact prompt, so all analyses rerun offline.
+
+\subsection{Ground truth and the checker}
+
+For each portfolio we compute a set of facts with ETF Watch's own functions: totals (value, cost, profit and loss and its percentage), the exchange rate and its change over the period, and per holding the price, share count, average cost, native and TWD cost and value, profit and loss, weight, one-week, one-month and three-month returns and price changes, maximum drawdown, 20- and 60-day moving averages, and period high and low. Currency-group weights are added when a portfolio mixes markets.
+
+The checker (\cref{alg:checker}) first masks digit strings that are not claims: dates, ticker codes such as 0050, moving-average names (MA20), period words (``1 week'', ``3 months''), list numbering and small bare counts. It then extracts each remaining Arabic numeral with its unit (percent, percentage points, \emph{wan} ($10^4$) and \emph{yi} ($10^8$)). A claim's \emph{scope} is the set of tickers named in the same sentence or, failing that, the holding the current bullet is about. The claim is compared with facts in scope (plus portfolio-level facts) under a tolerance set by its written precision: a value written with $d$ decimals may differ by $0.5\times10^{-d}$ of its unit; trailing zeros in integers widen the tolerance accordingly (``216,000'' is read as precise to the thousand); hedges such as ``about'' widen it to 1\% (0.5 percentage points for percentages). A claim is \emph{supported} if it matches a fact in scope, \emph{misattributed} if it matches only another holding's fact, a \emph{sign error} if it matches a signed fact's magnitude but is introduced with the opposite direction word (``rose'' for a loss), and \emph{unsupported} otherwise. The claim error rate is the share of claims that are not supported. We also flag explicit advice phrases and statements that a figure is unavailable (abstention).
+
+\begin{figure}[t]
+\centering
+\fbox{\begin{minipage}{0.92\linewidth}\small
+\textbf{Input:} briefing text $T$, facts $F$, tickers $K$.\\
+1. Mask dates, tickers in $K$, moving-average names, period words, list numbers.\\
+2. For each line, track the holding the current bullet is about.\\
+3. For each numeral $x$ with unit $u$ and precision $d$: scope $S \leftarrow$ tickers in its sentence, else the bullet's holding.\\
+4. $\tau \leftarrow$ tolerance$(d, u)$, widened for hedges. If $\exists f \in F_S$ with $\big||x|-|f|\big| \le \tau$: \emph{supported} (or \emph{sign error} if the direction word contradicts $f$); else if a match exists outside $S$: \emph{misattributed}; else \emph{unsupported}.
+\end{minipage}}
+\caption{Numeric checker. $F_S$ denotes facts of holdings in $S$ plus portfolio-level facts.}
+\label{alg:checker}
+\end{figure}
+
+\subsection{Statistics}
+
+Error rates are pooled over claims. Confidence intervals are 95\% percentile intervals from 2{,}000 bootstrap resamples of portfolios (resampling all briefings of a portfolio together, since briefings of one portfolio are not independent). Condition differences are paired by portfolio; we report the mean per-portfolio difference with a bootstrap interval and a sign-flip permutation $p$-value. All random seeds are fixed.
+
+\section{Results}
+
+\subsection{RQ1 and RQ2: error rates by condition}
+
+\begin{table}[t]
+\centering
+\caption{Claim-level results. Brackets are 95\% portfolio-bootstrap intervals. ``Abstains'' is the share of briefings stating that some figure is unavailable.}
+\label{tab:main}
+\small
+\input{tables/main}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/error_rates}
+\caption{Claim error rate per portfolio (dots, two briefings pooled) and overall (bars).}
+\label{fig:rates}
+\end{figure}
+
+\Cref{tab:main} and \cref{fig:rates} summarise the results. RESULTS-PARAGRAPH-1
+
+\begin{table}[t]
+\centering
+\caption{Error types (counts of claims).}
+\label{tab:types}
+\small
+\input{tables/types}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Error rate by what a claim is about (errors / claims), classified from the nearest keyword before the number.}
+\label{tab:categories}
+\small
+\input{tables/categories}
+\end{table}
+
+RESULTS-PARAGRAPH-2
+
+\subsection{RQ3: how reliable is the checker?}
+
+We validate the checker in two ways. \emph{Error injection} measures recall on errors whose ground truth is known: in each \computed{} briefing we pick up to two supported numbers at random and replace each with a value off by a random relative amount (small: 5--15\%; medium: 15--50\%; large: 50--150\%), keeping its formatting. Over \PerturbN{} injected errors the checker flags \PerturbRecall\% (small \PerturbRecallSmall\%, medium \PerturbRecallMedium\%, large \PerturbRecallLarge\%), while the labels of all other claims change in \PerturbFalseAlarm\% of cases. Missed injections are values that happen to land within tolerance of a different true figure in scope, the price of matching against many facts. AUDIT-PARAGRAPH
+
+\section{Discussion and limitations}
+
+DISCUSSION-PARAGRAPH
+
+\paragraph{Limitations.} We evaluate one model, one prompt template and synthetic portfolios; real prices and news headlines may change the error profile. The checker reads only Arabic numerals, so claims written in Chinese numerals (``about one third'') are not scored, and a correct-looking number can still be used in a wrong sentence (e.g., the right value described as the wrong period). Derived figures outside our fact set, such as the difference between two returns, are counted as unsupported unless listed; the manual audit estimates how often this happens. Two samples per condition and portfolio capture sampling variability only coarsely.
+
+\section{Conclusion}
+
+CONCLUSION-PARAGRAPH
+
+\section*{AI usage statement}
+
+This project was carried out with an AI assistant (Claude, Anthropic) used through a chat interface with code execution. \textbf{The AI assistant} proposed the experimental design from the author's request to extend HW2, wrote the experiment, checker and analysis code and its tests, searched for related work, and drafted this paper. \textbf{The author} chose the research direction, ran all model calls on her own Azure OpenAI deployment, checked the generated briefings, reviewed and edited the text, and is responsible for every claim. The model under study (\ModelName) was used only as the object of the experiment. AUDIT-STATEMENT A longer reflection on what the assistant did well and where it fell short is in the repository (\texttt{AI\_USAGE.md}).
+
+\bibliographystyle{unsrtnat}
+\bibliography{refs}
+
+\appendix
+
+\section{Prompts}
+\label{app:prompts}
+
+All conditions share ETF Watch's system prompt and briefing instruction (Traditional Chinese; English translation shown). System prompt: ``You are a careful personal investment information assistant. Answer in Traditional Chinese. Rules: (1) Use only the numbers and facts provided in the holdings data and news headlines; do not invent prices, dates or data. (2) Do not give buy, sell, add or reduce advice and do not predict prices; you may describe trends and risks objectively. (3) [news] (4) Keep the tone plain and concise.'' Instruction: ``Write a weekly holdings briefing in Markdown with: a one-sentence summary (overall unrealised profit and loss and the direction this week); observations per holding (2--3 sentences each: 1-week / 1-month performance, trend, related news); points to watch (2--3 objective risks such as concentration, drawdown or currency effects; no buy or sell advice). End with: `This is information, not investment advice.'\,'' The exact Chinese text is in \texttt{src/bn/contexts.py} and in ETF Watch's \texttt{llm.py}.
+
+\end{document}
