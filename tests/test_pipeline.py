@@ -141,6 +141,7 @@ def test_quantity_hint():
     assert checker.quantity_hint("本週整體組合約小幅虧損 ") is None
     assert checker.quantity_hint("最大回撤介於 -12.8% 至 ") == ("max_drawdown",)
     assert checker.quantity_hint("漲了 ") is None
+    assert checker.quantity_hint("近 3 個月報酬為 ") == ("return_3m",)  # hold-out audit regression
 
 
 def test_checker_skips_index_names_ranges_and_bounds(case, facts):
@@ -171,3 +172,8 @@ def test_weight_sum_with_rounding(case, facts):
     shown = sum(round(w * 100, 1) for _, w in ws[:2])
     rep = checker.check(f"{ws[0][0]} 與 {ws[1][0]} 合計約占 {shown:.1f}%。", facts, codes(case))
     assert rep.claims[0].status == "supported"
+
+
+def test_hint_ignores_bold_lead_in():
+    assert checker.quantity_hint("**盈虧結構與回撤風險**：目前整體報酬約 ") is None
+    assert checker.quantity_hint("近 1 週報酬：137.62 ÷ 140.86 - 1 ≈ ") == ("return_1w",)

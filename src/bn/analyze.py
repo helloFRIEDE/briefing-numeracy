@@ -17,33 +17,48 @@ import numpy as np
 
 from etfwatch.symbols import display_code
 
-from . import checker, portfolios, truth
+from . import checker, mechanism, portfolios, truth
 from .contexts import CONDITIONS
 
 LABEL = {"raw": "RAW", "computed": "COMPUTED", "partial": "PARTIAL"}
 ERROR_TYPES = ("unsupported", "wrong_quantity", "misattributed", "sign_error")
 
-# What a number is about, from the nearest keyword before it in its sentence.
+# What a number is about. Order of evidence: the quantity label the checker reads before a
+# percentage (近一週, 回撤, 占 ...), then the fact a supported claim matched, then keywords.
 CATEGORIES = [
-    ("return", r"近\s*1\s*週|近\s*一\s*週|本週|週|近\s*1\s*月|近\s*一\s*個?月|近\s*3\s*月|近\s*三\s*個?月|月|漲|跌"),
-    ("drawdown", r"回撤|跌幅最大|高點"),
-    ("weight", r"占|比重|比例|集中|權重|配置"),
-    ("pnl", r"帳面|報酬|損益|獲利|虧損|賺|賠"),
-    ("value", r"市值|成本|總值|資產|NT\$|新台幣|元"),
-    ("price", r"現價|股價|收盤|價格|均線|MA"),
-    ("fx", r"匯率|美元|台幣"),
+    ("return", r"近\s*[1一3三]\s*個?\s*[週周月]|本週|一週|一個月|三個月|漲幅|跌幅|上漲|下跌"),
+    ("drawdown", r"回撤"),
+    ("weight", r"占|佔|比重|集中|權重|配置"),
+    ("pnl", r"帳面|損益|獲利|虧損|浮盈|浮虧|未實現"),
+    ("value", r"市值|總值|資產|NT\$|新台幣|元"),
+    ("price", r"現價|股價|收盤|價格|均線|MA|高點|低點|日前"),
+    ("fx", r"匯率|美元"),
 ]
+_FACT_CAT = [("return_", "return"), ("change_", "return"), ("max_drawdown", "drawdown"), ("weight", "weight"),
+             ("pnl", "pnl"), ("total_pnl", "pnl"), ("value_to_cost", "pnl"), ("usd_twd", "fx"), ("fx_hist", "fx"),
+             ("total_value", "value"), ("total_cost", "value"), ("value_", "value"), ("cost_", "value"),
+             ("price", "price"), ("avg_cost", "price"), ("close_hist", "price"), ("ma", "price"), ("period_", "price")]
 
 
-def category(line: str, claim_text: str) -> str:
-    """Category of a claim, from the closest keyword before it on its line."""
+def category(line: str, claim_text: str, kind: str = "pct", fact: str = "") -> str:
+    """Category of a claim (see CATEGORIES)."""
     idx = line.find(claim_text)
-    prefix = line[max(0, idx - 14): idx] if idx >= 0 else line
+    prefix = line[:idx] if idx >= 0 else line
+    if kind == "pct":
+        hint = checker.quantity_hint(prefix)
+        if hint:
+            return next((c for h, c in _FACT_CAT if hint[0].startswith(h)), "other")
+    name = fact.split(":")[-1]
+    if name:
+        for h, c in _FACT_CAT:
+            if name.startswith(h):
+                return c
+    near = prefix[-14:]
     best, best_pos = "other", -1
-    for name, pat in CATEGORIES:
-        for m in re.finditer(pat, prefix):
+    for cname, pat in CATEGORIES:
+        for m in re.finditer(pat, near):
             if m.start() >= best_pos:
-                best, best_pos = name, m.start()
+                best, best_pos = cname, m.start()
     return best
 
 
@@ -75,7 +90,7 @@ def evaluate(cases: list[portfolios.PortfolioCase], records: list[dict]) -> tupl
             claims.append({
                 "key": rec["key"], "case_id": rec["case_id"], "condition": rec["condition"],
                 "claim": c.text, "kind": c.kind, "scope": "/".join(c.scope), "status": c.status,
-                "fact": c.fact or "", "category": category(c.line, c.text), "line": c.line,
+                "fact": c.fact or "", "category": category(c.line, c.text, c.kind, c.fact or ""), "line": c.line,
             })
     return briefs, claims
 
@@ -256,6 +271,26 @@ def audit_results(path: Path, claims: list[dict]) -> dict | None:
     }
 
 
+# PARTIAL: sentences that state a short-term direction although no period data was given
+_PER = re.compile(r"近一週|近 1 週|近1週|本週|這週|近一月|近 1 月|近一個月|短期|近期|短線")
+_DIR = re.compile(r"上漲|下跌|走強|走弱|回落|反彈|偏多|偏弱|走高|走低|拉回|回檔|續漲|持穩|小漲|小跌|變化不大|波動不大")
+_HEDGE = re.compile(r"無法|沒有|未提供|未有|並無|無相關|無.{0,4}資料|不足|缺乏|未見|不明|僅能|只能|推估|推測|可能|不確定|未能")
+
+
+def direction_candidates(records: list[dict]) -> tuple[list[dict], int]:
+    """Unhedged and hedged short-term direction sentences in PARTIAL briefings (first unhedged one per briefing)."""
+    out, hedged = [], 0
+    for r in sorted(records, key=lambda x: x["key"]):
+        if r["condition"] != "partial":
+            continue
+        sents = [s.strip() for s in re.split(r"(?<=[。；！？\n])", r["text"]) if _PER.search(s) and _DIR.search(s)]
+        hedged += any(_HEDGE.search(s) for s in sents)
+        bare = [s for s in sents if not _HEDGE.search(s)]
+        if bare:
+            out.append({"key": r["key"], "sentence": bare[0]})
+    return out, hedged
+
+
 def write_numbers(summary: dict, path: Path) -> None:
     """LaTeX macros so the paper's prose never retypes a number by hand."""
     s, out = summary["conditions"], []
@@ -277,6 +312,10 @@ def write_numbers(summary: dict, path: Path) -> None:
         mac(f"Claims{C}", f"{x['claims_per_briefing']:.1f}")
         mac(f"Abstain{C}", _pct(x["abstain_rate"], 0))
         mac(f"Advice{C}", str(x["advice_briefings"]))
+        mac(f"NClaims{C}", f"{x['n_claims']:,}".replace(",", "{,}"))
+        mac(f"InTok{C}", f"{x['median_in_tokens']:,.0f}".replace(",", "{,}"))
+        mac(f"Latency{C}", f"{x['median_latency_s']:.1f}")
+        mac(f"Wq{C}", str(x["by_type"]["wrong_quantity"]))
     for t in summary["tests"]:
         name = LABEL[t["a"]].title() + "Vs" + LABEL[t["b"]].title()
         mac(f"Diff{name}", _pct(t["mean_diff"]))
@@ -292,6 +331,40 @@ def write_numbers(summary: dict, path: Path) -> None:
         mac("AuditLabelled", str(a["n_labelled"]))
         mac("AuditTrueErrors", str(a["n_true_errors"]))
         mac("AuditRecall", _pct(a["recall"] or 0, 0))
+    h, hf = summary.get("audit_holdout"), summary.get("audit_holdout_frozen")
+    if h:
+        mac("HoldFlagged", str(h["n_flagged"]))
+        mac("HoldPrecision", _pct(h["precision"] or 0, 0))
+        mac("HoldSupported", str(h["n_supported"]))
+        mac("HoldMissed", str(h["supported_but_wrong"]))
+    if hf:
+        mac("HoldFrozenTrue", str(hf["flagged_true_errors"]))
+        mac("HoldFrozenPrecision", _pct(hf["precision"], 0))
+        mac("HoldFrozenMissed", str(hf["supported_but_wrong"]))
+        mac("HoldFrozenCommit", hf["checker_commit"])
+    m = summary.get("mechanism")
+    if m:
+        mac("MechN", str(m["n_quoted_bases"]))
+        mac("MechLookupErr", _pct(m["lookup_error_rate"], 0))
+        mac("MechLookupBad", str(m["n_quoted_bases"] - round(m["lookup_error_rate"] * m["n_quoted_bases"])))
+        mac("MechInSeries", str(m["lookup_errors_in_series"]))
+        mac("MechLookupWrong", str(round(m["lookup_error_rate"] * m["n_quoted_bases"])))
+        mac("MechArithOk", _pct(m["arith_ok_rate"], 0))
+        mac("MechWithRet", str(m["n_with_return"]))
+        mac("MechWrongRet", str(m["n_wrong_return"]))
+        mac("MechWrongRetLookup", str(m["wrong_return_lookup"]))
+        mac("MechWrongRetArith", str(m["wrong_return_arith_only"]))
+        mac("MechOffsetNeg", _pct(m["offset_negative_share"], 0))
+        mac("LatestQuoted", str(m["latest_quoted"]))
+        mac("LatestWrong", str(m["latest_wrong"]))
+        mac("LatestWrongPct", _pct(m["latest_wrong"] / m["latest_quoted"] if m["latest_quoted"] else 0, 0))
+        mac("LatestSecondLast", str(m["latest_wrong_second_last"]))
+    d = summary.get("partial_direction")
+    if d:
+        mac("DirCandidates", str(d["candidates"]))
+        mac("DirConfirmed", str(d["confirmed"]) if d["confirmed"] is not None else "?")
+        mac("DirHedged", str(d["hedged"]))
+        mac("DirBriefings", str(d["briefings"]))
     v = summary.get("validation")
     if v:
         mac("PerturbN", str(v["n_perturbed"]))
@@ -335,6 +408,9 @@ def main(root: Path, n_boot: int = 2000, seed: int = 0) -> dict:
             "abstain_rate": float(np.mean([r["abstains"] for r in rows])),
             "advice_briefings": sum(r["advice"] > 0 for r in rows),
             "mean_chars": float(np.mean([r["chars"] for r in rows])),
+            "median_in_tokens": float(np.median([(rec.get("usage") or {}).get("prompt_tokens", 0)
+                                                 for rec in records if rec["condition"] == c])),
+            "median_latency_s": float(np.median([r["latency_s"] for r in rows if r["latency_s"] is not None])),
         }
         counts = defaultdict(lambda: [0, 0])
         for cl in claims:
@@ -352,6 +428,33 @@ def main(root: Path, n_boot: int = 2000, seed: int = 0) -> dict:
     if not sample_path.exists():
         audit_sample(claims, sample_path)
     summary["audit"] = audit_results(root / "results" / "audit_labels.csv", claims)
+    summary["audit_holdout"] = audit_results(root / "results" / "audit_holdout_labels.csv", claims)
+    frozen = root / "results" / "audit_holdout_frozen.json"
+    summary["audit_holdout_frozen"] = json.loads(frozen.read_text(encoding="utf-8")) if frozen.exists() else None
+    mrows = mechanism.analyse({c.case_id: c for c in cases}, records)
+    mechanism.write(mrows, root / "results" / "mechanism.csv")
+    msum = mechanism.summarise(mrows)
+    offs = msum["offsets"]
+    msum["offset_negative_share"] = sum(o < 0 for o in offs) / len(offs) if offs else 0.0
+    lq = mechanism.latest_quotes({c.case_id: c for c in cases}, records)
+    msum["latest_quoted"] = len(lq)
+    msum["latest_wrong"] = sum(not q["ok"] for q in lq)
+    msum["latest_wrong_second_last"] = sum(q["pos_from_end"] == 1 for q in lq)
+    summary["mechanism"] = msum
+
+    cands, hedged = direction_candidates(records)
+    cpath, lpath = root / "results" / "partial_direction_candidates.csv", root / "results" / "partial_direction_labels.csv"
+    with cpath.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["key", "sentence"])
+        w.writeheader()
+        w.writerows(cands)
+    confirmed = None
+    if lpath.exists():
+        labels = {r["key"]: r["label"] for r in csv.DictReader(lpath.open(encoding="utf-8"))}
+        confirmed = sum(labels.get(c["key"]) == "unsupported" for c in cands)
+    summary["partial_direction"] = {"briefings": sum(r["condition"] == "partial" for r in records),
+                                    "candidates": len(cands), "confirmed": confirmed, "hedged": hedged}
+
     val_path = root / "results" / "validation.json"
     if val_path.exists():
         summary["validation"] = json.loads(val_path.read_text(encoding="utf-8"))

@@ -49,19 +49,21 @@ _SENT_SPLIT = re.compile(r"(?<=[。；！？!?;])")
 _HINTS = [
     (re.compile(r"回撤"), ("max_drawdown",)),
     (re.compile(r"近\s*[3三]\s*個?\s*月|[3三]\s*個\s*月|三月|近一季"), ("return_3m",)),
-    (re.compile(r"近\s*[1一]\s*個?\s*月|[1一]\s*個\s*月|近月|單月|月報酬"), ("return_1m",)),
-    (re.compile(r"近\s*[1一]\s*週|[1一]\s*週|[1一]\s*周|單週|週報酬"), ("return_1w",)),
+    (re.compile(r"近\s*[1一]\s*個?\s*月|[1一]\s*個\s*月|近月|單月"), ("return_1m",)),
+    (re.compile(r"近\s*[1一]\s*週|[1一]\s*週|[1一]\s*周|單週"), ("return_1w",)),
     (re.compile(r"占|佔|比重|權重|比例|集中|合計|配置"), ("weight",)),
     (re.compile(r"帳面|未實現|損益|買進以來|買入以來|浮盈|浮虧|成本"), ("pnl_pct", "total_pnl_pct", "value_to_cost")),
     (re.compile(r"匯率|美元|台幣|貶值|升值"), ("usd_twd",)),
 ]
-_CLAUSE_START = re.compile(r"[，,、；;：:]")
+_CLAUSE_START = re.compile(r"[，,、；;]")
 _PAREN = re.compile(r"（[^（）]*）|\([^()]*\)")
 
 
 def quantity_hint(prefix: str) -> tuple[str, ...] | None:
     """Allowed fact-name prefixes for a percentage, from the nearest label in its clause."""
     prefix = _PAREN.sub("", prefix)  # "近一週（相較 5 日前的 154.41）約上漲 1%": the label is outside the brackets
+    # a bold lead-in ("**盈虧結構與回撤風險**：整體報酬 ...") is a heading, not the number's label
+    prefix = re.split(r"\*\*\s*[：:]", prefix)[-1]
     starts = [m.end() for m in _CLAUSE_START.finditer(prefix)]
     clause = prefix[starts[-1]:] if starts else prefix
     found = []  # (end, length, start, names)

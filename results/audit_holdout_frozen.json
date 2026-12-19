@@ -1,0 +1,8 @@
+{
+ "checker_commit": "19f73cc",
+ "n_flagged": 30,
+ "flagged_true_errors": 28,
+ "n_supported": 30,
+ "supported_but_wrong": 1,
+ "precision": 0.9333333333333333
+}
