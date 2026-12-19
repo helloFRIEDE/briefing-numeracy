@@ -1,0 +1,30 @@
+{
+ "seed": 7,
+ "n_perturbed": 120,
+ "recall": 0.9916666666666667,
+ "recall_by_size": {
+  "Small": 0.975,
+  "Medium": 1.0,
+  "Large": 1.0
+ },
+ "n_by_size": {
+  "Small": 40,
+  "Medium": 44,
+  "Large": 36
+ },
+ "size_ranges": {
+  "Small": [
+   0.05,
+   0.15
+  ],
+  "Medium": [
+   0.15,
+   0.5
+  ],
+  "Large": [
+   0.5,
+   1.5
+  ]
+ },
+ "false_alarm": 0.0
+}

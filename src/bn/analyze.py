@@ -21,7 +21,7 @@ from . import checker, portfolios, truth
 from .contexts import CONDITIONS
 
 LABEL = {"raw": "RAW", "computed": "COMPUTED", "partial": "PARTIAL"}
-ERROR_TYPES = ("unsupported", "misattributed", "sign_error")
+ERROR_TYPES = ("unsupported", "wrong_quantity", "misattributed", "sign_error")
 
 # What a number is about, from the nearest keyword before it in its sentence.
 CATEGORIES = [
@@ -155,7 +155,7 @@ def write_tables(summary: dict, cat_table: dict, out_dir: Path) -> None:
         r"Error type & " + " & ".join(LABEL[c] for c in CONDITIONS) + r" \\",
         r"\midrule",
     ]
-    names = {"unsupported": "Unsupported value", "misattributed": "Wrong holding", "sign_error": "Wrong direction"}
+    names = {"unsupported": "Unsupported value", "wrong_quantity": "Wrong quantity", "misattributed": "Wrong holding", "sign_error": "Wrong direction"}
     for t in ERROR_TYPES:
         lines.append(names[t] + " & " + " & ".join(str(s[c]["by_type"][t]) for c in CONDITIONS) + r" \\")
     lines.append(r"\midrule")
@@ -229,21 +229,30 @@ def audit_sample(claims: list[dict], path: Path, n_flagged: int = 60, n_supporte
             w.writerow({k: c[k] for k in ("key", "claim", "status", "fact", "line")} | {"label": ""})
 
 
-def audit_results(path: Path) -> dict | None:
-    """Checker precision / miss rate from manual labels (label = 'error' or 'ok')."""
+def audit_results(path: Path, claims: list[dict]) -> dict | None:
+    """Checker precision / misses from manual labels, joined with the checker's current verdicts.
+
+    `label` is the auditor's verdict on the number itself: 'error' (it does not equal the true
+    figure at its written precision) or 'ok'.
+    """
     if not path.exists():
         return None
+    status = {(c["key"], c["claim"], c["line"]): c["status"] for c in claims}
     rows = [r for r in csv.DictReader(path.open(encoding="utf-8")) if r.get("label") in ("error", "ok")]
-    if not rows:
-        return None
-    flagged = [r for r in rows if r["status"] != "supported"]
-    supported = [r for r in rows if r["status"] == "supported"]
+    rows = [r | {"now": status.get((r["key"], r["claim"], r["line"]))} for r in rows]
+    rows = [r for r in rows if r["now"] is not None]
+    flagged = [r for r in rows if r["now"] != "supported"]
+    supported = [r for r in rows if r["now"] == "supported"]
+    errors = [r for r in rows if r["label"] == "error"]
     return {
+        "n_labelled": len(rows),
         "n_flagged": len(flagged),
         "flagged_true_errors": sum(r["label"] == "error" for r in flagged),
         "precision": sum(r["label"] == "error" for r in flagged) / len(flagged) if flagged else None,
         "n_supported": len(supported),
         "supported_but_wrong": sum(r["label"] == "error" for r in supported),
+        "n_true_errors": len(errors),
+        "recall": sum(r["now"] != "supported" for r in errors) / len(errors) if errors else None,
     }
 
 
@@ -280,6 +289,9 @@ def write_numbers(summary: dict, path: Path) -> None:
         mac("AuditPrecision", _pct(a["precision"] or 0, 0))
         mac("AuditSupported", str(a["n_supported"]))
         mac("AuditMissed", str(a["supported_but_wrong"]))
+        mac("AuditLabelled", str(a["n_labelled"]))
+        mac("AuditTrueErrors", str(a["n_true_errors"]))
+        mac("AuditRecall", _pct(a["recall"] or 0, 0))
     v = summary.get("validation")
     if v:
         mac("PerturbN", str(v["n_perturbed"]))
@@ -339,7 +351,7 @@ def main(root: Path, n_boot: int = 2000, seed: int = 0) -> dict:
     sample_path = root / "results" / "audit_sample.csv"
     if not sample_path.exists():
         audit_sample(claims, sample_path)
-    summary["audit"] = audit_results(root / "results" / "audit_labels.csv")
+    summary["audit"] = audit_results(root / "results" / "audit_labels.csv", claims)
     val_path = root / "results" / "validation.json"
     if val_path.exists():
         summary["validation"] = json.loads(val_path.read_text(encoding="utf-8"))

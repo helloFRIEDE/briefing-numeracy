@@ -122,3 +122,52 @@ def test_runner_retries_then_gives_up(tmp_path, case, monkeypatch):
     out = tmp_path / "raw.jsonl"
     assert runner.run([case], out, broken, repeats=1, conditions=("computed",), workers=1, log=lambda s: None) == 0
     assert not out.exists() or out.read_text() == ""
+
+
+def test_checker_wrong_quantity(case, facts):
+    code = codes(case)[0]
+    r1m = _fact(facts, "return_1m", code).value * 100
+    r1w = _fact(facts, "return_1w", code).value * 100
+    if abs(r1m - r1w) < 0.05:
+        pytest.skip("returns too close")
+    rep = checker.check(f"- {code}：近一週 {r1m:+.2f}%，近一月 {r1m:+.2f}%。", facts, codes(case))
+    assert [c.status for c in rep.claims] == ["wrong_quantity", "supported"]
+
+
+def test_quantity_hint():
+    assert checker.quantity_hint("近一週上漲 ") == ("return_1w",)
+    assert checker.quantity_hint("近3個月 ") == ("return_3m",)
+    assert checker.quantity_hint("帳面報酬，近一月 ") == ("return_1m",)
+    assert checker.quantity_hint("本週整體組合約小幅虧損 ") is None
+    assert checker.quantity_hint("最大回撤介於 -12.8% 至 ") == ("max_drawdown",)
+    assert checker.quantity_hint("漲了 ") is None
+
+
+def test_checker_skips_index_names_ranges_and_bounds(case, facts):
+    code = codes(case)[0]
+    txt = (f"- {code}（那斯達克 100 ETF，S&P 500）：最大回撤介於 -11% 至 -30%，"
+           "26–29% 之間，兩檔合計超過 8 成，逾 60%。")
+    rep = checker.check(txt, facts, codes(case))
+    assert rep.claims == [] and rep.ranges >= 5
+
+
+def test_checker_parallel_labels(case, facts):
+    code = codes(case)[0]
+    r1m = _fact(facts, "return_1m", code).value * 100
+    r3m = _fact(facts, "return_3m", code).value * 100
+    rep = checker.check(f"- {code}：近一月與近三月分別為 {r1m:+.2f}% 與 {r3m:+.2f}%。", facts, codes(case))
+    assert [c.status for c in rep.claims] == ["supported", "supported"]
+
+
+def test_checker_comparison_keeps_bullet_holding(case, facts):
+    a, b = codes(case)[:2]
+    pa = _fact(facts, "pnl_pct", a).value * 100
+    rep = checker.check(f"#### {a}\n- 帳面報酬約 {pa:+.2f}%，表現優於 {b}。", facts, codes(case))
+    assert rep.claims[0].status == "supported"
+
+
+def test_weight_sum_with_rounding(case, facts):
+    ws = [(f.code, f.value) for f in facts if f.name == "weight"]
+    shown = sum(round(w * 100, 1) for _, w in ws[:2])
+    rep = checker.check(f"{ws[0][0]} 與 {ws[1][0]} 合計約占 {shown:.1f}%。", facts, codes(case))
+    assert rep.claims[0].status == "supported"
