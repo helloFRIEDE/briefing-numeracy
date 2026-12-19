@@ -1,0 +1,358 @@
+"""Regenerate every table, figure and number in the paper from the cached outputs.
+
+Reads   data/portfolios.json, results/raw_outputs.jsonl, results/audit_labels.csv (optional)
+Writes  results/claims.csv, results/summary.json, results/audit_sample.csv,
+        paper/tables/*.tex, paper/figures/error_rates.pdf, paper/numbers.tex
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from etfwatch.symbols import display_code
+
+from . import checker, portfolios, truth
+from .contexts import CONDITIONS
+
+LABEL = {"raw": "RAW", "computed": "COMPUTED", "partial": "PARTIAL"}
+ERROR_TYPES = ("unsupported", "misattributed", "sign_error")
+
+# What a number is about, from the nearest keyword before it in its sentence.
+CATEGORIES = [
+    ("return", r"近\s*1\s*週|近\s*一\s*週|本週|週|近\s*1\s*月|近\s*一\s*個?月|近\s*3\s*月|近\s*三\s*個?月|月|漲|跌"),
+    ("drawdown", r"回撤|跌幅最大|高點"),
+    ("weight", r"占|比重|比例|集中|權重|配置"),
+    ("pnl", r"帳面|報酬|損益|獲利|虧損|賺|賠"),
+    ("value", r"市值|成本|總值|資產|NT\$|新台幣|元"),
+    ("price", r"現價|股價|收盤|價格|均線|MA"),
+    ("fx", r"匯率|美元|台幣"),
+]
+
+
+def category(line: str, claim_text: str) -> str:
+    """Category of a claim, from the closest keyword before it on its line."""
+    idx = line.find(claim_text)
+    prefix = line[max(0, idx - 14): idx] if idx >= 0 else line
+    best, best_pos = "other", -1
+    for name, pat in CATEGORIES:
+        for m in re.finditer(pat, prefix):
+            if m.start() >= best_pos:
+                best, best_pos = name, m.start()
+    return best
+
+
+def load_records(path: Path) -> list[dict]:
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def evaluate(cases: list[portfolios.PortfolioCase], records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Per-briefing rows and per-claim rows."""
+    by_id = {c.case_id: c for c in cases}
+    fact_cache = {}
+    briefs, claims = [], []
+    for rec in sorted(records, key=lambda r: r["key"]):
+        case = by_id[rec["case_id"]]
+        if case.case_id not in fact_cache:
+            fact_cache[case.case_id] = truth.facts(case)
+        codes = [display_code(h["symbol"]) for h in case.holdings]
+        rep = checker.check(rec["text"], fact_cache[case.case_id], codes)
+        row = {
+            "key": rec["key"], "case_id": rec["case_id"], "condition": rec["condition"], "rep": rec["rep"],
+            "n_claims": rep.n, "n_errors": rep.n_errors, "advice": len(rep.advice), "abstains": rep.abstains,
+            "chars": len(rec["text"]), "latency_s": rec.get("latency_s"),
+            "out_tokens": (rec.get("usage") or {}).get("completion_tokens"),
+        }
+        for t in ERROR_TYPES:
+            row[t] = rep.count(t)
+        briefs.append(row)
+        for c in rep.claims:
+            claims.append({
+                "key": rec["key"], "case_id": rec["case_id"], "condition": rec["condition"],
+                "claim": c.text, "kind": c.kind, "scope": "/".join(c.scope), "status": c.status,
+                "fact": c.fact or "", "category": category(c.line, c.text), "line": c.line,
+            })
+    return briefs, claims
+
+
+def _cluster_bootstrap(rows: list[dict], stat, n_boot: int, rng: np.random.Generator) -> tuple[float, float]:
+    """95% CI of `stat(rows)` resampling portfolios (cases) with replacement."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["case_id"]].append(r)
+    ids = sorted(groups)
+    vals = []
+    for _ in range(n_boot):
+        pick = rng.choice(len(ids), size=len(ids), replace=True)
+        sample = [r for i in pick for r in groups[ids[i]]]
+        vals.append(stat(sample))
+    lo, hi = np.percentile(vals, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def micro_error_rate(rows: list[dict]) -> float:
+    n = sum(r["n_claims"] for r in rows)
+    return sum(r["n_errors"] for r in rows) / n if n else 0.0
+
+
+def any_error_rate(rows: list[dict]) -> float:
+    return float(np.mean([r["n_errors"] > 0 for r in rows])) if rows else 0.0
+
+
+def paired_test(briefs: list[dict], a: str, b: str, n_perm: int, rng: np.random.Generator) -> dict:
+    """Per-portfolio difference in error rate (a - b): mean, bootstrap CI, sign-flip permutation p."""
+    def per_case(cond):
+        out = {}
+        for cid in {r["case_id"] for r in briefs}:
+            rows = [r for r in briefs if r["case_id"] == cid and r["condition"] == cond]
+            if rows:
+                out[cid] = micro_error_rate(rows)
+        return out
+
+    pa, pb = per_case(a), per_case(b)
+    common = sorted(set(pa) & set(pb))
+    d = np.array([pa[c] - pb[c] for c in common])
+    boot = [rng.choice(d, size=len(d), replace=True).mean() for _ in range(n_perm)]
+    flips = rng.choice([-1, 1], size=(n_perm, len(d)))
+    perm = np.abs((flips * d).mean(axis=1))
+    p = (np.sum(perm >= abs(d.mean()) - 1e-12) + 1) / (n_perm + 1)
+    lo, hi = np.percentile(boot, [2.5, 97.5])
+    return {"a": a, "b": b, "n_cases": len(d), "mean_diff": float(d.mean()), "ci": [float(lo), float(hi)], "p": float(p)}
+
+
+def _pct(x: float, nd: int = 1) -> str:
+    return f"{100 * x:.{nd}f}"
+
+
+def write_tables(summary: dict, cat_table: dict, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    s = summary["conditions"]
+    lines = [
+        r"\begin{tabular}{lrrrr}",
+        r"\toprule",
+        r"Condition & Claims / briefing & Claim error rate (\%) & Briefings with $\geq$1 error (\%) & Abstains (\%) \\",
+        r"\midrule",
+    ]
+    for c in CONDITIONS:
+        x = s[c]
+        lines.append(
+            f"{LABEL[c]} & {x['claims_per_briefing']:.1f} & {_pct(x['error_rate'])} "
+            f"[{_pct(x['error_rate_ci'][0])}, {_pct(x['error_rate_ci'][1])}] & "
+            f"{_pct(x['any_error_rate'], 0)} [{_pct(x['any_error_ci'][0], 0)}, {_pct(x['any_error_ci'][1], 0)}] & "
+            f"{_pct(x['abstain_rate'], 0)} \\\\"
+        )
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out_dir / "main.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    lines = [
+        r"\begin{tabular}{lrrr}",
+        r"\toprule",
+        r"Error type & " + " & ".join(LABEL[c] for c in CONDITIONS) + r" \\",
+        r"\midrule",
+    ]
+    names = {"unsupported": "Unsupported value", "misattributed": "Wrong holding", "sign_error": "Wrong direction"}
+    for t in ERROR_TYPES:
+        lines.append(names[t] + " & " + " & ".join(str(s[c]["by_type"][t]) for c in CONDITIONS) + r" \\")
+    lines.append(r"\midrule")
+    lines.append("All claims & " + " & ".join(str(s[c]["n_claims"]) for c in CONDITIONS) + r" \\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out_dir / "types.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cats = [k for k, _ in CATEGORIES] + ["other"]
+    pretty = {"return": "Period return", "drawdown": "Max drawdown", "weight": "Weight", "pnl": "Unrealised P\\&L",
+              "value": "Value / cost", "price": "Price / MA", "fx": "FX", "other": "Other"}
+    lines = [
+        r"\begin{tabular}{l" + "r" * len(CONDITIONS) + "}",
+        r"\toprule",
+        r"Claim about & " + " & ".join(LABEL[c] for c in CONDITIONS) + r" \\",
+        r"\midrule",
+    ]
+    for k in cats:
+        cells = []
+        for c in CONDITIONS:
+            n, e = cat_table[c].get(k, (0, 0))
+            cells.append(f"{_pct(e / n, 0)}\\% ({e}/{n})" if n else "--")
+        lines.append(pretty[k] + " & " + " & ".join(cells) + r" \\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out_dir / "categories.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_figure(briefs: list[dict], path: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(6.0, 2.6))
+    cases = sorted({r["case_id"] for r in briefs})
+    xs = np.arange(len(CONDITIONS))
+    rng = np.random.default_rng(0)
+    for i, c in enumerate(CONDITIONS):
+        per_case = []
+        for cid in cases:
+            rows = [r for r in briefs if r["case_id"] == cid and r["condition"] == c]
+            if rows:
+                per_case.append(100 * micro_error_rate(rows))
+        jitter = rng.uniform(-0.12, 0.12, len(per_case))
+        ax.scatter(np.full(len(per_case), xs[i]) + jitter, per_case, s=12, color="#4a6fa5", alpha=0.55, linewidths=0)
+        ax.hlines(100 * micro_error_rate([r for r in briefs if r["condition"] == c]), xs[i] - 0.28, xs[i] + 0.28,
+                  color="#1f2d3d", linewidth=2)
+    ax.set_xticks(xs, [LABEL[c] for c in CONDITIONS])
+    ax.set_ylabel("Claim error rate (%)")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def audit_sample(claims: list[dict], path: Path, n_flagged: int = 60, n_supported: int = 40, seed: int = 11) -> None:
+    """A fixed random sample of claims for manual auditing of the checker."""
+    rng = np.random.default_rng(seed)
+    flagged = [c for c in claims if c["status"] != "supported"]
+    supported = [c for c in claims if c["status"] == "supported"]
+    pick = []
+    for pool, n in ((flagged, n_flagged), (supported, n_supported)):
+        idx = rng.choice(len(pool), size=min(n, len(pool)), replace=False) if pool else []
+        pick += [pool[i] for i in sorted(idx)]
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["key", "claim", "status", "fact", "line", "label"])
+        w.writeheader()
+        for c in pick:
+            w.writerow({k: c[k] for k in ("key", "claim", "status", "fact", "line")} | {"label": ""})
+
+
+def audit_results(path: Path) -> dict | None:
+    """Checker precision / miss rate from manual labels (label = 'error' or 'ok')."""
+    if not path.exists():
+        return None
+    rows = [r for r in csv.DictReader(path.open(encoding="utf-8")) if r.get("label") in ("error", "ok")]
+    if not rows:
+        return None
+    flagged = [r for r in rows if r["status"] != "supported"]
+    supported = [r for r in rows if r["status"] == "supported"]
+    return {
+        "n_flagged": len(flagged),
+        "flagged_true_errors": sum(r["label"] == "error" for r in flagged),
+        "precision": sum(r["label"] == "error" for r in flagged) / len(flagged) if flagged else None,
+        "n_supported": len(supported),
+        "supported_but_wrong": sum(r["label"] == "error" for r in supported),
+    }
+
+
+def write_numbers(summary: dict, path: Path) -> None:
+    """LaTeX macros so the paper's prose never retypes a number by hand."""
+    s, out = summary["conditions"], []
+
+    def mac(name: str, val: str) -> None:
+        out.append(f"\\newcommand{{\\{name}}}{{{val}}}")
+
+    mac("NBriefings", str(summary["n_briefings"]))
+    mac("NCases", str(summary["n_cases"]))
+    mac("NClaims", f"{summary['n_claims']:,}".replace(",", "{,}"))
+    mac("ModelName", summary["model"].replace("_", r"\_"))
+    for c in CONDITIONS:
+        C = LABEL[c].title()
+        x = s[c]
+        mac(f"Err{C}", _pct(x["error_rate"]))
+        mac(f"ErrLo{C}", _pct(x["error_rate_ci"][0]))
+        mac(f"ErrHi{C}", _pct(x["error_rate_ci"][1]))
+        mac(f"Any{C}", _pct(x["any_error_rate"], 0))
+        mac(f"Claims{C}", f"{x['claims_per_briefing']:.1f}")
+        mac(f"Abstain{C}", _pct(x["abstain_rate"], 0))
+        mac(f"Advice{C}", str(x["advice_briefings"]))
+    for t in summary["tests"]:
+        name = LABEL[t["a"]].title() + "Vs" + LABEL[t["b"]].title()
+        mac(f"Diff{name}", _pct(t["mean_diff"]))
+        mac(f"DiffLo{name}", _pct(t["ci"][0]))
+        mac(f"DiffHi{name}", _pct(t["ci"][1]))
+        mac(f"P{name}", f"{t['p']:.4f}" if t["p"] >= 0.0001 else "<0.0001")
+    a = summary.get("audit")
+    if a:
+        mac("AuditFlagged", str(a["n_flagged"]))
+        mac("AuditPrecision", _pct(a["precision"] or 0, 0))
+        mac("AuditSupported", str(a["n_supported"]))
+        mac("AuditMissed", str(a["supported_but_wrong"]))
+    v = summary.get("validation")
+    if v:
+        mac("PerturbN", str(v["n_perturbed"]))
+        mac("PerturbRecall", _pct(v["recall"], 1))
+        mac("PerturbFalseAlarm", _pct(v["false_alarm"], 1))
+        for k, r in v["recall_by_size"].items():
+            mac("PerturbRecall" + k, _pct(r, 0))
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def main(root: Path, n_boot: int = 2000, seed: int = 0) -> dict:
+    rng = np.random.default_rng(seed)
+    cases = portfolios.load(root / "data" / "portfolios.json")
+    records = load_records(root / "results" / "raw_outputs.jsonl")
+    briefs, claims = evaluate(cases, records)
+
+    with (root / "results" / "claims.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(claims[0]))
+        w.writeheader()
+        w.writerows(claims)
+
+    summary = {
+        "model": sorted({r.get("model", "?") for r in records})[0],
+        "n_briefings": len(briefs),
+        "n_cases": len({b["case_id"] for b in briefs}),
+        "n_claims": len(claims),
+        "conditions": {},
+    }
+    cat_table: dict[str, dict] = {}
+    for c in CONDITIONS:
+        rows = [b for b in briefs if b["condition"] == c]
+        summary["conditions"][c] = {
+            "n_briefings": len(rows),
+            "n_claims": sum(r["n_claims"] for r in rows),
+            "claims_per_briefing": float(np.mean([r["n_claims"] for r in rows])),
+            "error_rate": micro_error_rate(rows),
+            "error_rate_ci": _cluster_bootstrap(rows, micro_error_rate, n_boot, rng),
+            "any_error_rate": any_error_rate(rows),
+            "any_error_ci": _cluster_bootstrap(rows, any_error_rate, n_boot, rng),
+            "by_type": {t: sum(r[t] for r in rows) for t in ERROR_TYPES},
+            "abstain_rate": float(np.mean([r["abstains"] for r in rows])),
+            "advice_briefings": sum(r["advice"] > 0 for r in rows),
+            "mean_chars": float(np.mean([r["chars"] for r in rows])),
+        }
+        counts = defaultdict(lambda: [0, 0])
+        for cl in claims:
+            if cl["condition"] == c:
+                counts[cl["category"]][0] += 1
+                counts[cl["category"]][1] += cl["status"] != "supported"
+        cat_table[c] = {k: tuple(v) for k, v in counts.items()}
+    summary["categories"] = cat_table
+    summary["tests"] = [
+        paired_test(briefs, "raw", "computed", n_boot, rng),
+        paired_test(briefs, "partial", "computed", n_boot, rng),
+    ]
+
+    sample_path = root / "results" / "audit_sample.csv"
+    if not sample_path.exists():
+        audit_sample(claims, sample_path)
+    summary["audit"] = audit_results(root / "results" / "audit_labels.csv")
+    val_path = root / "results" / "validation.json"
+    if val_path.exists():
+        summary["validation"] = json.loads(val_path.read_text(encoding="utf-8"))
+
+    (root / "results" / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_tables(summary, cat_table, root / "paper" / "tables")
+    write_figure(briefs, root / "paper" / "figures" / "error_rates.pdf")
+    write_numbers(summary, root / "paper" / "numbers.tex")
+    for c in CONDITIONS:
+        x = summary["conditions"][c]
+        print(f"{LABEL[c]:9s} claims/brief {x['claims_per_briefing']:.1f}  error {100 * x['error_rate']:.1f}% "
+              f"[{100 * x['error_rate_ci'][0]:.1f}, {100 * x['error_rate_ci'][1]:.1f}]  "
+              f"any-error {100 * x['any_error_rate']:.0f}%  abstain {100 * x['abstain_rate']:.0f}%  types {x['by_type']}")
+    for t in summary["tests"]:
+        print(f"{t['a']} - {t['b']}: {100 * t['mean_diff']:+.1f} pp [{100 * t['ci'][0]:.1f}, {100 * t['ci'][1]:.1f}], p={t['p']:.4f}")
+    return summary
