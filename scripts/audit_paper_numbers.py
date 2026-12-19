@@ -14,7 +14,9 @@ from pathlib import Path
 PAPER = Path(__file__).resolve().parents[1] / "paper" / "main.tex"
 # Setup constants that are design choices, not results.
 ALLOW = {"126", "2", "3", "5", "20", "60", "10^4", "10^8", "95", "2{,}000", "1", "0.5", "15", "50", "150",
-         "0050", "00878", "2330", "2026", "4", "0.92", "0.72", "10^{-d}", "1906", "2017", "216,000"}  # 216,000 = worked example of the tolerance rule
+         "0050", "00878", "2330", "2026", "4", "0.92", "0.72", "10^{-d}", "1906", "2017", "216,000",  # worked example of the tolerance rule
+         "21", "63", "100", "80", "40", "30", "191.59",  # lags, index name, examples, audit sample sizes
+         "0.93", "0.40", "0.56", "50"}  # layout widths, colour mix
 SKIP = re.compile(
     r"\\(?:cite[pt]?|ref|cref|Cref|label|url|href|input|includegraphics|texttt|begin|end|usepackage|documentclass)"
     r"(?:\[[^\]]*\])?\{[^}]*\}|%.*$|\$[^$]*\$|\\[a-zA-Z]+|cdb2afc|[A-Za-z]+\d+[A-Za-z0-9]*",

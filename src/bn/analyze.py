@@ -228,6 +228,34 @@ def write_figure(briefs: list[dict], path: Path) -> None:
     plt.close(fig)
 
 
+def write_offset_figure(mrows: list[dict], path: Path) -> None:
+    """Histogram of lookup offsets: quoted base position minus the requested lag."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    offs = [r["offset"] for r in mrows if r["offset"] is not None] + [0] * sum(r["lookup_ok"] for r in mrows)
+    if not offs:
+        return
+    lo, hi = max(min(offs), -25), min(max(offs), 25)
+    fig, ax = plt.subplots(figsize=(6.0, 2.4))
+    bins = np.arange(lo - 0.5, hi + 1.5, 1)
+    clipped = np.clip(offs, lo, hi)
+    counts, _, patches = ax.hist(clipped, bins=bins, color="#9aa9bd", edgecolor="white", linewidth=0.5)
+    for patch, left in zip(patches, bins[:-1]):
+        if abs(left + 0.5) < 1e-9:
+            patch.set_facecolor("#1f2d3d")
+    ax.set_xlabel("Quoted base position minus requested lag (trading days)")
+    ax.set_ylabel("Quoted bases")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def audit_sample(claims: list[dict], path: Path, n_flagged: int = 60, n_supported: int = 40, seed: int = 11) -> None:
     """A fixed random sample of claims for manual auditing of the checker."""
     rng = np.random.default_rng(seed)
@@ -355,6 +383,9 @@ def write_numbers(summary: dict, path: Path) -> None:
         mac("MechWrongRetLookup", str(m["wrong_return_lookup"]))
         mac("MechWrongRetArith", str(m["wrong_return_arith_only"]))
         mac("MechOffsetNeg", _pct(m["offset_negative_share"], 0))
+        mac("MechFiveN", str(m["lag5_n"]))
+        mac("MechFiveOk", str(m["lag5_ok"]))
+        mac("MechFivePrev", str(m["lag5_prev_close"]))
         mac("LatestQuoted", str(m["latest_quoted"]))
         mac("LatestWrong", str(m["latest_wrong"]))
         mac("LatestWrongPct", _pct(m["latest_wrong"] / m["latest_quoted"] if m["latest_quoted"] else 0, 0))
@@ -433,6 +464,7 @@ def main(root: Path, n_boot: int = 2000, seed: int = 0) -> dict:
     summary["audit_holdout_frozen"] = json.loads(frozen.read_text(encoding="utf-8")) if frozen.exists() else None
     mrows = mechanism.analyse({c.case_id: c for c in cases}, records)
     mechanism.write(mrows, root / "results" / "mechanism.csv")
+    write_offset_figure(mrows, root / "paper" / "figures" / "lookup_offsets.pdf")
     msum = mechanism.summarise(mrows)
     offs = msum["offsets"]
     msum["offset_negative_share"] = sum(o < 0 for o in offs) / len(offs) if offs else 0.0

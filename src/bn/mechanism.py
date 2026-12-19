@@ -120,6 +120,10 @@ def summarise(rows: list[dict]) -> dict:
         "wrong_return_lookup": sum(not r["lookup_ok"] for r in wrong_ret),
         "wrong_return_arith_only": sum(r["lookup_ok"] and not r["arith_ok"] for r in wrong_ret),
         "arith_ok_rate": sum(bool(r["arith_ok"]) for r in with_ret) / len(with_ret) if with_ret else 0.0,
+        # one-week lookups that quoted the previous day's close (position 1 from the end)
+        "lag5_n": sum(r["lag"] == 5 for r in rows),
+        "lag5_ok": sum(r["lag"] == 5 and r["lookup_ok"] for r in rows),
+        "lag5_prev_close": sum(r["lag"] == 5 and r["offset"] == -4 for r in rows),
     }
 
 
