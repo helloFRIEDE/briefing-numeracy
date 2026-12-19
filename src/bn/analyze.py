@@ -224,7 +224,7 @@ def write_figure(briefs: list[dict], path: Path) -> None:
     ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
     ax.set_axisbelow(True)
     fig.tight_layout()
-    fig.savefig(path)
+    fig.savefig(path, metadata={"CreationDate": None})  # byte-reproducible
     plt.close(fig)
 
 
@@ -252,7 +252,7 @@ def write_offset_figure(mrows: list[dict], path: Path) -> None:
     ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
     ax.set_axisbelow(True)
     fig.tight_layout()
-    fig.savefig(path)
+    fig.savefig(path, metadata={"CreationDate": None})  # byte-reproducible
     plt.close(fig)
 
 
